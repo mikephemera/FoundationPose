@@ -129,6 +129,10 @@ class PoseRefinePredictor:
       self.cfg['zfar'] = np.inf
     if 'normal_uint8' not in self.cfg:
       self.cfg['normal_uint8'] = False
+    if 'trans_normalizer' not in self.cfg:
+      self.cfg['trans_normalizer'] = [0.1, 0.1, 0.1]
+    if 'rot_normalizer' not in self.cfg:
+      self.cfg['rot_normalizer'] = 0.26  # ~15 degrees in radians
     logging.info(f"self.cfg: \n {OmegaConf.to_yaml(self.cfg)}")
 
     self.dataset = PoseRefinePairH5Dataset(cfg=self.cfg, h5_file='', mode='test')
