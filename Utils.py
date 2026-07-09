@@ -34,6 +34,7 @@ from transformations import *
 from scipy.spatial import cKDTree
 from collections import OrderedDict
 import ruamel.yaml
+from device_utils import manual_seed_all, normalize_device
 yaml = ruamel.yaml.YAML()
 code_dir = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(code_dir)
@@ -104,6 +105,7 @@ set_logging_format()
 
 
 def make_mesh_tensors(mesh, device='cuda', max_tex_size=None):
+  device = normalize_device(device)
   mesh_tensors = {}
   if isinstance(mesh.visual, trimesh.visual.texture.TextureVisuals):
     img = np.array(mesh.visual.material.image.convert('RGB'))
@@ -142,26 +144,30 @@ def nvdiffrast_render(K=None, H=None, W=None, ob_in_cams=None, glctx=None, conte
   @light_dir: in cam space
   @light_pos: in cam space
   '''
+  device = ob_in_cams.device if torch.is_tensor(ob_in_cams) else normalize_device(context)
+  if not torch.is_tensor(ob_in_cams):
+    ob_in_cams = torch.as_tensor(ob_in_cams, dtype=torch.float, device=device)
+
   if glctx is None:
     if context == 'gl':
       glctx = dr.RasterizeGLContext()
-    elif context=='cuda':
-      glctx = dr.RasterizeCudaContext()
+    elif context in ('cuda', 'musa'):
+      glctx = dr.RasterizeCudaContext(device)
     else:
       raise NotImplementedError
     logging.info("created context")
 
   if mesh_tensors is None:
-    mesh_tensors = make_mesh_tensors(mesh)
+    mesh_tensors = make_mesh_tensors(mesh, device=device)
   pos = mesh_tensors['pos']
   vnormals = mesh_tensors['vnormals']
   pos_idx = mesh_tensors['faces']
   has_tex = 'tex' in mesh_tensors
 
-  ob_in_glcams = torch.tensor(glcam_in_cvcam, device='cuda', dtype=torch.float)[None]@ob_in_cams
+  ob_in_glcams = torch.tensor(glcam_in_cvcam, device=device, dtype=torch.float)[None]@ob_in_cams
   if projection_mat is None:
     projection_mat = projection_matrix_from_intrinsics(K, height=H, width=W, znear=0.001, zfar=100)
-  projection_mat = torch.as_tensor(projection_mat.reshape(-1,4,4), device='cuda', dtype=torch.float)
+  projection_mat = torch.as_tensor(projection_mat.reshape(-1,4,4), device=device, dtype=torch.float)
   mtx = projection_mat@ob_in_glcams
 
   if output_size is None:
@@ -175,7 +181,7 @@ def nvdiffrast_render(K=None, H=None, W=None, ob_in_cams=None, glctx=None, conte
     t = H-bbox2d[:,1]
     r = bbox2d[:,2]
     b = H-bbox2d[:,3]
-    tf = torch.eye(4, dtype=torch.float, device='cuda').reshape(1,4,4).expand(len(ob_in_cams),4,4).contiguous()
+    tf = torch.eye(4, dtype=torch.float, device=device).reshape(1,4,4).expand(len(ob_in_cams),4,4).contiguous()
     tf[:,0,0] = W/(r-l)
     tf[:,1,1] = H/(t-b)
     tf[:,3,0] = (W-r-l)/(r-l)
@@ -202,15 +208,15 @@ def nvdiffrast_render(K=None, H=None, W=None, ob_in_cams=None, glctx=None, conte
 
   if use_light:
     if light_dir is not None:
-      light_dir_neg = -torch.as_tensor(light_dir, dtype=torch.float, device='cuda')
+      light_dir_neg = -torch.as_tensor(light_dir, dtype=torch.float, device=device)
     else:
-      light_dir_neg = torch.as_tensor(light_pos, dtype=torch.float, device='cuda').reshape(1,1,3) - pts_cam
+      light_dir_neg = torch.as_tensor(light_pos, dtype=torch.float, device=device).reshape(1,1,3) - pts_cam
     diffuse_intensity = (F.normalize(vnormals_cam, dim=-1) * F.normalize(light_dir_neg, dim=-1)).sum(dim=-1).clip(0, 1)[...,None]
     diffuse_intensity_map, _ = dr.interpolate(diffuse_intensity, rast_out, pos_idx)  # (N_pose, H, W, 1)
     if light_color is None:
       light_color = color
     else:
-      light_color = torch.as_tensor(light_color, device='cuda', dtype=torch.float)
+      light_color = torch.as_tensor(light_color, device=device, dtype=torch.float)
     color = color*w_ambient + diffuse_intensity_map*light_color*w_diffuse
 
   color = color.clip(0,1)
@@ -226,9 +232,10 @@ def set_seed(random_seed):
   np.random.seed(random_seed)
   random.seed(random_seed)
   torch.manual_seed(random_seed)
-  torch.cuda.manual_seed_all(random_seed)
-  torch.backends.cudnn.deterministic = True
-  torch.backends.cudnn.benchmark = False
+  manual_seed_all(random_seed)
+  if torch.cuda.is_available():
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
 
 def add_err(pred,gt,model_pts,symetry_tfs=np.eye(4)[None]):
@@ -302,6 +309,65 @@ def make_grid_image(imgs, nrow, padding=5, pad_value=255):
   return grid
 
 
+def _depth_to_torch(depth, device):
+  is_numpy = isinstance(depth, np.ndarray)
+  depth_tensor = torch.as_tensor(depth, dtype=torch.float, device=device)
+  return depth_tensor, is_numpy
+
+
+def _restore_depth_type(depth_tensor, is_numpy):
+  if is_numpy:
+    return depth_tensor.detach().cpu().numpy()
+  return depth_tensor
+
+
+def _depth_patches(depth, radius):
+  k = radius * 2 + 1
+  padded = F.pad(depth.reshape(1, 1, *depth.shape), (radius, radius, radius, radius), value=float("nan"))
+  patches = F.unfold(padded, kernel_size=k).reshape(k * k, *depth.shape)
+  offsets = []
+  for dy in range(-radius, radius + 1):
+    for dx in range(-radius, radius + 1):
+      offsets.append(float(dx * dx + dy * dy))
+  dist2 = torch.as_tensor(offsets, dtype=depth.dtype, device=depth.device).reshape(-1, 1, 1)
+  return patches, dist2
+
+
+def _erode_depth_torch(depth, radius=2, depth_diff_thres=0.001, ratio_thres=0.8, zfar=100, device='cuda'):
+  device = normalize_device(device)
+  depth_tensor, is_numpy = _depth_to_torch(depth, device)
+  patches, _ = _depth_patches(depth_tensor, radius)
+  in_bounds = torch.isfinite(patches)
+  total = in_bounds.sum(dim=0).clamp_min(1)
+  center = depth_tensor.reshape(1, *depth_tensor.shape)
+  bad = in_bounds & ((patches < 0.001) | (patches >= zfar) | (torch.abs(patches - center) > depth_diff_thres))
+  ratio = bad.sum(dim=0).float() / total.float()
+  invalid_center = (depth_tensor < 0.001) | (depth_tensor >= zfar)
+  out = torch.where(invalid_center | (ratio > ratio_thres), torch.zeros_like(depth_tensor), depth_tensor)
+  return _restore_depth_type(out, is_numpy)
+
+
+def _bilateral_filter_depth_torch(depth, radius=2, zfar=100, sigmaD=2, sigmaR=100000, device='cuda'):
+  device = normalize_device(device)
+  depth_tensor, is_numpy = _depth_to_torch(depth, device)
+  patches, dist2 = _depth_patches(depth_tensor, radius)
+  valid = torch.isfinite(patches) & (patches >= 0.001) & (patches < zfar)
+  num_valid = valid.sum(dim=0)
+  valid_sum = torch.where(valid, patches, torch.zeros_like(patches)).sum(dim=0)
+  mean_depth = valid_sum / num_valid.clamp_min(1).to(depth_tensor.dtype)
+  center = depth_tensor.reshape(1, *depth_tensor.shape)
+  close_to_mean = torch.abs(patches - mean_depth.reshape(1, *mean_depth.shape)) < 0.01
+  valid = valid & close_to_mean
+  spatial = -dist2 / (2.0 * sigmaD * sigmaD)
+  depth_term = -((center - patches) * (center - patches)) / (2.0 * sigmaR * sigmaR)
+  weights = torch.exp(spatial + depth_term)
+  weights = torch.where(valid, weights, torch.zeros_like(weights))
+  weight_sum = weights.sum(dim=0)
+  weighted_depth = (weights * torch.where(valid, patches, torch.zeros_like(patches))).sum(dim=0)
+  out = torch.where((weight_sum > 0) & (num_valid > 0), weighted_depth / weight_sum.clamp_min(1e-12), torch.zeros_like(depth_tensor))
+  return _restore_depth_type(out, is_numpy)
+
+
 if wp is not None:
   @wp.kernel(enable_backward=False)
   def bilateral_filter_depth_kernel(depth:wp.array(dtype=float, ndim=2), out:wp.array(dtype=float, ndim=2), radius:int, zfar:float, sigmaD:float, sigmaR:float):
@@ -345,6 +411,9 @@ if wp is not None:
       out[h,w] = sum/sum_weight
 
   def bilateral_filter_depth(depth, radius=2, zfar=100, sigmaD=2, sigmaR=100000, device='cuda'):
+    device = normalize_device(device)
+    if device.type == 'musa':
+      return _bilateral_filter_depth_torch(depth, radius=radius, zfar=zfar, sigmaD=sigmaD, sigmaR=sigmaR, device=device)
     if isinstance(depth, np.ndarray):
       depth_wp = wp.array(depth, dtype=float, device=device)
     else:
@@ -387,6 +456,9 @@ if wp is not None:
 
 
   def erode_depth(depth, radius=2, depth_diff_thres=0.001, ratio_thres=0.8, zfar=100, device='cuda'):
+    device = normalize_device(device)
+    if device.type == 'musa':
+      return _erode_depth_torch(depth, radius=radius, depth_diff_thres=depth_diff_thres, ratio_thres=ratio_thres, zfar=zfar, device=device)
     depth_wp = wp.from_torch(torch.as_tensor(depth, dtype=torch.float, device=device))
     out_wp = wp.zeros(depth.shape, dtype=float, device=device)
     wp.launch(kernel=erode_depth_kernel, device=device, dim=[depth.shape[0], depth.shape[1]], inputs=[depth_wp, out_wp, radius, depth_diff_thres, ratio_thres, zfar],)
@@ -395,6 +467,15 @@ if wp is not None:
     if isinstance(depth, np.ndarray):
       depth_out = depth_out.data.cpu().numpy()
     return depth_out
+
+
+else:
+  def bilateral_filter_depth(depth, radius=2, zfar=100, sigmaD=2, sigmaR=100000, device='cuda'):
+    return _bilateral_filter_depth_torch(depth, radius=radius, zfar=zfar, sigmaD=sigmaD, sigmaR=sigmaR, device=device)
+
+
+  def erode_depth(depth, radius=2, depth_diff_thres=0.001, ratio_thres=0.8, zfar=100, device='cuda'):
+    return _erode_depth_torch(depth, radius=radius, depth_diff_thres=depth_diff_thres, ratio_thres=ratio_thres, zfar=zfar, device=device)
 
 
 
@@ -427,9 +508,10 @@ def depth2xyzmap_batch(depths, Ks, zfar):
   bs = depths.shape[0]
   invalid_mask = (depths<0.001) | (depths>zfar)
   H,W = depths.shape[-2:]
-  vs,us = torch.meshgrid(torch.arange(0,H),torch.arange(0,W), indexing='ij')
-  vs = vs.reshape(-1).float().cuda()[None].expand(bs,-1)
-  us = us.reshape(-1).float().cuda()[None].expand(bs,-1)
+  device = depths.device
+  vs,us = torch.meshgrid(torch.arange(0,H, device=device),torch.arange(0,W, device=device), indexing='ij')
+  vs = vs.reshape(-1).float()[None].expand(bs,-1)
+  us = us.reshape(-1).float()[None].expand(bs,-1)
   zs = depths.reshape(bs,-1)
   Ks = Ks[:,None].expand(bs,zs.shape[-1],3,3)
   xs = (us-Ks[...,0,2])*zs/Ks[...,0,0]  #(B,N)
@@ -585,31 +667,34 @@ def compute_crop_window_tf_batch(pts=None, H=None, W=None, poses=None, K=None, c
   '''
   def compute_tf_batch(left, right, top, bottom):
     B = len(left)
+    device = left.device
+    dtype = left.dtype
     left = left.round()
     right = right.round()
     top = top.round()
     bottom = bottom.round()
 
-    tf = torch.eye(3)[None].expand(B,-1,-1).contiguous()
+    tf = torch.eye(3, device=device, dtype=dtype)[None].expand(B,-1,-1).contiguous()
     tf[:,0,2] = -left
     tf[:,1,2] = -top
-    new_tf = torch.eye(3)[None].expand(B,-1,-1).contiguous()
+    new_tf = torch.eye(3, device=device, dtype=dtype)[None].expand(B,-1,-1).contiguous()
     new_tf[:,0,0] = out_size[0]/(right-left)
     new_tf[:,1,1] = out_size[1]/(bottom-top)
     tf = new_tf@tf
     return tf
 
   B = len(poses)
-  torch.set_default_tensor_type('torch.cuda.FloatTensor')
+  device = poses.device if torch.is_tensor(poses) else normalize_device()
+  dtype = poses.dtype if torch.is_tensor(poses) else torch.float
   if method=='box_3d':
     radius = mesh_diameter*crop_ratio/2
     offsets = torch.tensor([0,0,0,
                         radius,0,0,
                         -radius,0,0,
                         0,radius,0,
-                        0,-radius,0]).reshape(-1,3)
+                        0,-radius,0], device=device, dtype=dtype).reshape(-1,3)
     pts = poses[:,:3,3].reshape(-1,1,3)+offsets.reshape(1,-1,3)
-    K = torch.as_tensor(K)
+    K = torch.as_tensor(K, device=device, dtype=dtype)
     projected = (K@pts.reshape(-1,3).T).T
     uvs = projected[:,:2]/projected[:,2:3]
     uvs = uvs.reshape(B, -1, 2)

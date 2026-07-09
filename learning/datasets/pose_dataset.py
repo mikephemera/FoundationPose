@@ -15,6 +15,7 @@ import torch
 code_dir = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(f'{code_dir}/../../../../')
 from Utils import *
+from device_utils import normalize_device
 
 
 @dataclass
@@ -117,11 +118,12 @@ class BatchPoseData:
                 pass
         return self
 
-    def cuda(self):
+    def cuda(self, device=None):
+        device = normalize_device(device)
         for k in self.__dict__:
             if self.__dict__[k] is not None:
               try:
-                self.__dict__[k] = self.__dict__[k].cuda()
+                self.__dict__[k] = self.__dict__[k].to(device)
               except:
                 pass
         return self
@@ -132,4 +134,3 @@ class BatchPoseData:
         if self.__dict__[k] is not None:
           out.__dict__[k] = self.__dict__[k][ids.to(self.__dict__[k].device)]
       return out
-
