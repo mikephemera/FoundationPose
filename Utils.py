@@ -932,13 +932,24 @@ def pose_to_egocentric_delta_pose(A_in_cam, B_in_cam):
 
 
 
+def project_rotation_matrix(rot):
+  '''Project batched 3x3 matrices to SO(3) with a Gram-Schmidt pass.'''
+  row0 = F.normalize(rot[...,0,:], dim=-1)
+  row1 = rot[...,1,:] - (row0 * rot[...,1,:]).sum(dim=-1, keepdim=True) * row0
+  row1 = F.normalize(row1, dim=-1)
+  row2 = torch.cross(row0, row1, dim=-1)
+  return torch.stack((row0, row1, row2), dim=-2)
+
+
 def egocentric_delta_pose_to_pose(A_in_cam, trans_delta, rot_mat_delta):
   '''Used for Pose Refinement. Given the object's two poses in camera, convert them to relative poses in camera's egocentric view
   @A_in_cam: (B,4,4) torch tensor
   '''
   B_in_cam = torch.eye(4, dtype=torch.float, device=A_in_cam.device)[None].expand(len(A_in_cam),-1,-1).contiguous()
   B_in_cam[:,:3,3] = A_in_cam[:,:3,3]+trans_delta
-  B_in_cam[:,:3,:3] = rot_mat_delta@A_in_cam[:,:3,:3]
+  rot_mat_delta = project_rotation_matrix(rot_mat_delta)
+  rot_mat_a = project_rotation_matrix(A_in_cam[:,:3,:3])
+  B_in_cam[:,:3,:3] = project_rotation_matrix(rot_mat_delta@rot_mat_a)
   return B_in_cam
 
 
